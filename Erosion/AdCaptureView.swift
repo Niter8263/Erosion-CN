@@ -533,6 +533,8 @@ struct AdCaptureView: View {
             AdCaptureAppPickerSheet(
                 options: appOptions,
                 isLoading: isLoadingApps,
+                errorText: loadError,
+                onRetry: { loadAppOptionsIfNeeded(force: true) },
                 selection: $selected
             )
         }
@@ -742,18 +744,29 @@ struct AdCaptureView: View {
 
     // MARK: 动作
 
-    private func loadAppOptionsIfNeeded() {
-        guard appOptions.isEmpty, !isLoadingApps else { return }
+    private func loadAppOptionsIfNeeded(force: Bool = false) {
+        if !force {
+            guard appOptions.isEmpty, !isLoadingApps else { return }
+        }
+        guard !isLoadingApps else { return }
+
         isLoadingApps = true
         loadError = nil
+        if force { appOptions = [] }
 
         let selfBID = Bundle.main.bundleIdentifier ?? "com.jbdotparty.Erosion"
 
-        // 与 AdCacheBlockerView.loadAllInstalledContainers 保持同一套取法：
-        // 后台只做容器枚举 + Bundle ID 解析，回主线程再取显示名。
+        // 三级兜底解析 Bundle ID：
+        // 1. CSStore 已有的容器图谱（不触发发现）
+        // 2. CSStore 允许触发发现（首次进入时快照可能还没加载，这一步是关键）
+        // 3. 直接读容器目录的 xattr
+        // 都失败时用容器 UUID 兜底，保证列表永远不为空，也不会漏条目。
         DispatchQueue.global(qos: .userInitiated).async {
             var discovered: [(path: String, bid: String, isGroup: Bool)] = []
             var seenKeys = Set<String>()
+            var rawAppCount = 0
+            var rawGroupCount = 0
+            var resolvedCount = 0
 
             let roots: [(base: String, isGroup: Bool)] = [
                 (FSURL.appContainers.path, false),
@@ -761,18 +774,45 @@ struct AdCaptureView: View {
             ]
 
             for root in roots {
-                for raw in fsHandlers.getDirPaths(root.base) {
+                var paths = fsHandlers.getDirPaths(root.base)
+                if paths.isEmpty {
+                    // 枚举接口没给东西时，直接列目录兜一层
+                    _ = wq.grantAccess(path: root.base, requireWrite: false)
+                    let names = (try? fm.contentsOfDirectory(atPath: root.base)) ?? []
+                    paths = names.map { (root.base as NSString).appendingPathComponent($0) }
+                }
+                if root.isGroup {
+                    rawGroupCount = paths.count
+                } else {
+                    rawAppCount = paths.count
+                }
+
+                for raw in paths {
                     let norm = CSStoreEngine.normalizeVarPath(raw)
-                    guard let bid = CSStoreEngine.shared.bundleID(forContainerPath: norm, allowDiscovery: false),
-                          !bid.isEmpty,
-                          bid.caseInsensitiveCompare(selfBID) != .orderedSame else {
+                    let url = URL(fileURLWithPath: norm)
+
+                    var resolved = CSStoreEngine.shared.bundleID(forContainerPath: norm, allowDiscovery: false)
+                    if resolved == nil {
+                        // xattr 比触发 CSStore 发现便宜，先试它
+                        resolved = getBIDFromXattr(url)
+                    }
+                    if resolved == nil {
+                        resolved = CSStoreEngine.shared.bundleID(forContainerPath: norm, allowDiscovery: true)
+                    }
+                    if resolved != nil { resolvedCount += 1 }
+
+                    let bid = resolved ?? url.lastPathComponent
+                    guard !bid.isEmpty, bid.caseInsensitiveCompare(selfBID) != .orderedSame else {
                         continue
                     }
+
                     let key = "\(root.isGroup ? "g" : "a"):\(bid.lowercased())"
                     guard seenKeys.insert(key).inserted else { continue }
                     discovered.append((norm, bid, root.isGroup))
                 }
             }
+
+            let counts = (rawAppCount, rawGroupCount, resolvedCount)
 
             DispatchQueue.main.async {
                 let options = discovered.map { item -> AdCaptureAppOption in
@@ -793,8 +833,8 @@ struct AdCaptureView: View {
                 self.isLoadingApps = false
                 if options.isEmpty {
                     self.loadError = LocalizationManager.isEnglish
-                        ? "No container found. Check the App Group grant in the home log."
-                        : "没读到任何容器，去主页日志确认 App Group 权限是否正常。"
+                        ? "Scanned \(counts.0) app + \(counts.1) group containers, resolved \(counts.2) Bundle IDs, 0 entries. Check the App Group line in the home log."
+                        : "扫到 \(counts.0) 个应用容器、\(counts.1) 个共享组，解析出 \(counts.2) 个 Bundle ID，最终可用 0 条。请去主页日志看 App Group 那行是否为空。"
                 }
             }
         }
@@ -1014,6 +1054,8 @@ private struct AdCaptureAppPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let options: [AdCaptureAppOption]
     let isLoading: Bool
+    let errorText: String?
+    let onRetry: () -> Void
     @Binding var selection: AdCaptureAppOption?
 
     @State private var query = ""
@@ -1038,6 +1080,24 @@ private struct AdCaptureAppPickerSheet: View {
                         Text(Self.isEn ? "Reading containers…" : "正在读取容器…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if options.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "externaldrive.badge.questionmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text(errorText ?? (Self.isEn ? "No container available." : "没有可用的容器"))
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 24)
+                        Button {
+                            onRetry()
+                        } label: {
+                            Label(Self.isEn ? "Reload" : "重新加载", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
