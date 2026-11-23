@@ -113,6 +113,12 @@ nonisolated enum AdCaptureEngine {
     private static let videoExts: Set<String> = ["mp4", "mov", "m4v", "avi"]
     private static let configExts: Set<String> = ["json", "plist", "xml", "yaml", "yml"]
 
+    /// 日志 / 崩溃 / 数据库类文件：目录里这类文件占多数时判定为噪音
+    private static let logishExts: Set<String> = [
+        "log", "txt", "crash", "ips", "diag", "trace", "db", "sqlite",
+        "sqlite3", "wal", "shm", "realm", "tmp", "lock", "plist~"
+    ]
+
     /// 强命中的广告特征词（子串匹配）
     private static let adKeywords: [String] = [
         "splash", "launchad", "launch_ad", "openscreenad", "open_screen_ad",
@@ -131,7 +137,9 @@ nonisolated enum AdCaptureEngine {
         "umeng", "sensors", "mmkv", "nsurlsessiond", "webkit", "cookies",
         "httpstorages", "snapshot", "snapshots", "fscacheddata", "preferences",
         "downloads", "download", "uploads", "upload", "database", "databases",
-        "sdcache", "sdwebimage", "kingfisher", "yycache"
+        "sdcache", "sdwebimage", "kingfisher", "yycache",
+        // 标准根目录本身不该成为候选（只有散落文件直接落在这里时才会出现）
+        "documents", "library", "caches", "tmp", "temps", "application"
     ]
 
     // MARK: 快照
@@ -211,6 +219,7 @@ nonisolated enum AdCaptureEngine {
         var images = 0
         var videos = 0
         var configs = 0
+        var logFiles = 0
         var isNewDir = false
     }
 
@@ -249,6 +258,7 @@ nonisolated enum AdCaptureEngine {
             if imageExts.contains(ext) { d.images += 1 }
             else if videoExts.contains(ext) { d.videos += 1 }
             else if configExts.contains(ext) { d.configs += 1 }
+            else if logishExts.contains(ext) { d.logFiles += 1 }
 
             deltas[parent] = d
         }
@@ -262,6 +272,7 @@ nonisolated enum AdCaptureEngine {
                 images: d.images,
                 videos: d.videos,
                 configs: d.configs,
+                logFiles: d.logFiles,
                 isNewDir: d.isNewDir,
                 added: d.added
             )
@@ -301,6 +312,7 @@ nonisolated enum AdCaptureEngine {
             var images = 0
             var videos = 0
             var configs = 0
+            var logFiles = 0
             var newest: Double = 0
         }
 
@@ -348,6 +360,7 @@ nonisolated enum AdCaptureEngine {
                 if imageExts.contains(ext) { s.images += 1 }
                 else if videoExts.contains(ext) { s.videos += 1 }
                 else if configExts.contains(ext) { s.configs += 1 }
+                else if logishExts.contains(ext) { s.logFiles += 1 }
 
                 stats[parent] = s
             }
@@ -370,6 +383,7 @@ nonisolated enum AdCaptureEngine {
                 images: s.images,
                 videos: s.videos,
                 configs: s.configs,
+                logFiles: s.logFiles,
                 isNewDir: false,
                 added: 0
             )
@@ -407,6 +421,7 @@ nonisolated enum AdCaptureEngine {
         images: Int,
         videos: Int,
         configs: Int,
+        logFiles: Int,
         isNewDir: Bool,
         added: Int
     ) -> (score: Int, reasons: [AdCaptureReason], noisy: Bool) {
@@ -421,6 +436,12 @@ nonisolated enum AdCaptureEngine {
             return (0, [], true)
         }
         if lowered.hasPrefix(".com.apple.") || lowered == "cache.db" {
+            return (0, [], true)
+        }
+
+        // 名字正常但内容全是 .log / .crash / 数据库文件，同样判为噪音
+        let interesting = images + videos + configs
+        if logFiles > 0 && logFiles >= max(1, interesting) {
             return (0, [], true)
         }
 
