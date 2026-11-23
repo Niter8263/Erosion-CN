@@ -56,6 +56,14 @@ struct FMRootView: View {
                             systemImage: "lock.shield"
                         )
                     }
+                    NavigationLink {
+                        AdCaptureView()
+                    } label: {
+                        Label(
+                            LocalizationManager.isEnglish ? "Ad Cache Capture" : "广告缓存捕获",
+                            systemImage: "viewfinder"
+                       )
+                    }
                     NavigationLink("MobileGestalt 缓存目录", destination: FileBrowserView(path: MGURL.fsGestaltURL.deletingLastPathComponent(), shouldGrant: true))
                     NavigationLink("系统配置描述文件目录", destination: FileBrowserView(path: FSURL.configProfiles, shouldGrant: true))
                     NavigationLink("本应用文档目录 (Documents)", destination: FileBrowserView(path: URL.documentsDirectory))
