@@ -30,12 +30,16 @@ nonisolated struct AdCaptureFileMeta: Codable, Hashable, Sendable {
     var isDir: Bool
 }
 
+nonisolated struct AdCaptureTarget: Codable, Hashable, Sendable {
+    let containerPath: String
+    let bundleID: String
+    let isAppGroup: Bool
+}
+
 nonisolated struct AdCaptureSnapshot: Codable, Sendable {
-    var containerPath: String
-    var bundleID: String
-    var displayTitle: String
     var createdAt: Date
-    var files: [String: AdCaptureFileMeta]
+    var targets: [AdCaptureTarget]
+    var filesByContainer: [String: [String: AdCaptureFileMeta]]
 }
 
 nonisolated struct AdCaptureAppOption: Identifiable, Hashable, Sendable {
@@ -75,12 +79,16 @@ nonisolated struct AdCaptureHit: Identifiable, Hashable, Sendable {
     var id: String { fullPath }
     let relPath: String
     let fullPath: String
+    let containerPath: String
+    let isAppGroup: Bool
     let score: Int
     let bytes: Int64
     let fileCount: Int
     let newest: Date
     let reasons: [AdCaptureReason]
     let source: AdCaptureSource
+    /// true 表示这一条是单个配置文件（json / plist / xml），可直接锁它而不锁整目录
+    var isFile: Bool = false
 }
 
 // MARK: - 取消令牌
@@ -117,6 +125,11 @@ nonisolated enum AdCaptureEngine {
     private static let logishExts: Set<String> = [
         "log", "txt", "crash", "ips", "diag", "trace", "db", "sqlite",
         "sqlite3", "wal", "shm", "realm", "tmp", "lock", "plist~"
+    ]
+
+    /// 音频文件：音乐类 App 的歌曲缓存也很大，不能当成广告素材
+    private static let audioExts: Set<String> = [
+        "mp3", "m4a", "flac", "wav", "aac", "ape", "ogg", "opus", "wma"
     ]
 
     /// 强命中的广告特征词（子串匹配）
@@ -226,9 +239,12 @@ nonisolated enum AdCaptureEngine {
     static func diff(
         old: [String: AdCaptureFileMeta],
         new: [String: AdCaptureFileMeta],
-        containerPath: String
+        containerPath: String,
+        isAppGroup: Bool = false
     ) -> [AdCaptureHit] {
         var deltas: [String: DirDelta] = [:]
+        // 本次新增的小配置文件，单独列成可锁定条目
+        var configCandidates: [(rel: String, size: Int64, mtime: Double)] = []
 
         for (rel, meta) in new {
             let previous = old[rel]
@@ -260,6 +276,10 @@ nonisolated enum AdCaptureEngine {
             else if configExts.contains(ext) { d.configs += 1 }
             else if logishExts.contains(ext) { d.logFiles += 1 }
 
+            if isNew, configExts.contains(ext), meta.size > 0, meta.size <= 1_000_000 {
+                configCandidates.append((rel, meta.size, meta.mtime))
+            }
+
             deltas[parent] = d
         }
 
@@ -283,12 +303,49 @@ nonisolated enum AdCaptureEngine {
                 AdCaptureHit(
                     relPath: rel,
                     fullPath: (containerPath as NSString).appendingPathComponent(rel),
+                    containerPath: containerPath,
+                    isAppGroup: isAppGroup,
                     score: scored.score,
                     bytes: d.bytes,
                     fileCount: d.added + d.changed,
                     newest: Date(timeIntervalSince1970: d.newest),
                     reasons: scored.reasons,
                     source: .diff
+                )
+            )
+        }
+
+        // 配置文件单独成条：优先锁它比锁素材目录稳，路径通常不随日期变化
+        for f in configCandidates.prefix(30) {
+            let fileName = (f.rel as NSString).lastPathComponent
+            let scored = score(
+                name: fileName,
+                bytes: f.size,
+                images: 0,
+                videos: 0,
+                configs: 1,
+                logFiles: 0,
+                isNewDir: false,
+                added: 1
+            )
+            guard !scored.noisy else { continue }
+
+            var reasons = scored.reasons
+            if !reasons.contains(.config) { reasons.append(.config) }
+
+            hits.append(
+                AdCaptureHit(
+                    relPath: f.rel,
+                    fullPath: (containerPath as NSString).appendingPathComponent(f.rel),
+                    containerPath: containerPath,
+                    isAppGroup: isAppGroup,
+                    score: scored.score + 25,
+                    bytes: f.size,
+                    fileCount: 1,
+                    newest: Date(timeIntervalSince1970: f.mtime),
+                    reasons: reasons,
+                    source: .diff,
+                    isFile: true
                 )
             )
         }
@@ -304,6 +361,7 @@ nonisolated enum AdCaptureEngine {
     static func blindScan(
         containerURL: URL,
         maxDepth: Int = 4,
+        isAppGroup: Bool = false,
         token: AdCaptureCancelToken? = nil
     ) -> [AdCaptureHit] {
         struct Stats {
@@ -313,6 +371,7 @@ nonisolated enum AdCaptureEngine {
             var videos = 0
             var configs = 0
             var logFiles = 0
+            var audioFiles = 0
             var newest: Double = 0
         }
 
@@ -361,6 +420,7 @@ nonisolated enum AdCaptureEngine {
                 else if videoExts.contains(ext) { s.videos += 1 }
                 else if configExts.contains(ext) { s.configs += 1 }
                 else if logishExts.contains(ext) { s.logFiles += 1 }
+                else if audioExts.contains(ext) { s.audioFiles += 1 }
 
                 stats[parent] = s
             }
@@ -384,18 +444,21 @@ nonisolated enum AdCaptureEngine {
                 videos: s.videos,
                 configs: s.configs,
                 logFiles: s.logFiles,
+                audioFiles: s.audioFiles,
                 isNewDir: false,
                 added: 0
             )
             guard !scored.noisy, scored.score > 0 else { continue }
-            // 盲扫只保留有素材或配置、且体积不寒酸的目录
-            guard s.images + s.videos + s.configs > 0 else { continue }
+            // 放宽：不再要求必须有图片/视频/配置，纯二进制素材（.dat / 无扩展名）也能参与排序，
+            // 只要体积过得去；以音频为主的目录已经在 score 里被判为噪音。
             guard s.bytes >= 64 * 1024 else { continue }
 
             hits.append(
                 AdCaptureHit(
                     relPath: rel,
                     fullPath: (rootPath as NSString).appendingPathComponent(rel),
+                    containerPath: rootPath,
+                    isAppGroup: isAppGroup,
                     score: scored.score,
                     bytes: s.bytes,
                     fileCount: s.files,
@@ -413,6 +476,144 @@ nonisolated enum AdCaptureEngine {
         return Array(sorted.prefix(40))
     }
 
+    // MARK: 锁后复查
+
+    private struct DirSummary {
+        var bytes: Int64 = 0
+        var files = 0
+        var images = 0
+        var videos = 0
+        var configs = 0
+        var logFiles = 0
+    }
+
+    private static func dirSummary(
+        path: String,
+        maxDepth: Int,
+        token: AdCaptureCancelToken?
+    ) -> DirSummary {
+        var s = DirSummary()
+
+        func walkIt(_ p: String, _ d: Int) {
+            if token?.isCancelled == true { return }
+            if d > maxDepth { return }
+            guard let names = try? fm.contentsOfDirectory(atPath: p) else { return }
+            for n in names {
+                if n == "." || n == ".." { continue }
+                let full = (p as NSString).appendingPathComponent(n)
+                var st = stat()
+                guard lstat(full, &st) == 0 else { continue }
+                let fmt = st.st_mode & S_IFMT
+                if fmt == S_IFLNK { continue }
+                if fmt == S_IFDIR {
+                    walkIt(full, d + 1)
+                    continue
+                }
+                s.files += 1
+                s.bytes += Int64(st.st_size)
+                let ext = (n as NSString).pathExtension.lowercased()
+                if imageExts.contains(ext) { s.images += 1 }
+                else if videoExts.contains(ext) { s.videos += 1 }
+                else if configExts.contains(ext) { s.configs += 1 }
+                else if logishExts.contains(ext) { s.logFiles += 1 }
+            }
+        }
+
+        walkIt(path, 1)
+        return s
+    }
+
+    /// 复查某个父目录：只报告「加锁时间之后被动过」、且不在已知规则里的条目
+    static func rescanSiblings(
+        parentPath: String,
+        containerPath: String,
+        knownPaths: Set<String>,
+        since: Date,
+        isAppGroup: Bool,
+        token: AdCaptureCancelToken? = nil
+    ) -> [AdCaptureHit] {
+        let parent = (parentPath as NSString).standardizingPath
+        let sinceTS = since.timeIntervalSince1970
+        guard let names = try? fm.contentsOfDirectory(atPath: parent) else { return [] }
+
+        var hits: [AdCaptureHit] = []
+        for name in names {
+            if token?.isCancelled == true { break }
+            if name == "." || name == ".." { continue }
+
+            let full = (parent as NSString).appendingPathComponent(name)
+            let canon = AdCustomWatchStore.canonicalVarPath(full)
+            if knownPaths.contains(canon) { continue }
+
+            var st = stat()
+            guard lstat(full, &st) == 0 else { continue }
+            let fmt = st.st_mode & S_IFMT
+            if fmt == S_IFLNK { continue }
+
+            let isDir = (fmt == S_IFDIR)
+            let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000
+            guard mtime >= sinceTS else { continue }
+
+            var bytes: Int64 = isDir ? 0 : Int64(st.st_size)
+            var fileCount = isDir ? 0 : 1
+            var images = 0
+            var videos = 0
+            var configs = 0
+            var logFiles = 0
+
+            if isDir {
+                let summary = dirSummary(path: full, maxDepth: 2, token: token)
+                bytes = summary.bytes
+                fileCount = summary.files
+                images = summary.images
+                videos = summary.videos
+                configs = summary.configs
+                logFiles = summary.logFiles
+            } else {
+                let ext = (name as NSString).pathExtension.lowercased()
+                if imageExts.contains(ext) { images = 1 }
+                else if videoExts.contains(ext) { videos = 1 }
+                else if configExts.contains(ext) { configs = 1 }
+                else if logishExts.contains(ext) { logFiles = 1 }
+            }
+
+            let scored = score(
+                name: name,
+                bytes: bytes,
+                images: images,
+                videos: videos,
+                configs: configs,
+                logFiles: logFiles,
+                isNewDir: false,
+                added: 0
+            )
+            guard !scored.noisy, scored.score > 0 else { continue }
+
+            let rel: String
+            if full.count > containerPath.count + 1 {
+                rel = String(full.dropFirst(containerPath.count + 1))
+            } else {
+                rel = name
+            }
+
+            hits.append(
+                AdCaptureHit(
+                    relPath: rel,
+                    fullPath: canon,
+                    containerPath: containerPath,
+                    isAppGroup: isAppGroup,
+                    score: scored.score,
+                    bytes: bytes,
+                    fileCount: fileCount,
+                    newest: Date(timeIntervalSince1970: mtime),
+                    reasons: scored.reasons,
+                    source: .blind
+                )
+            )
+        }
+        return hits
+    }
+
     // MARK: 打分
 
     private static func score(
@@ -422,6 +623,7 @@ nonisolated enum AdCaptureEngine {
         videos: Int,
         configs: Int,
         logFiles: Int,
+        audioFiles: Int = 0,
         isNewDir: Bool,
         added: Int
     ) -> (score: Int, reasons: [AdCaptureReason], noisy: Bool) {
@@ -442,6 +644,11 @@ nonisolated enum AdCaptureEngine {
         // 名字正常但内容全是 .log / .crash / 数据库文件，同样判为噪音
         let interesting = images + videos + configs
         if logFiles > 0 && logFiles >= max(1, interesting) {
+            return (0, [], true)
+        }
+
+        // 音乐类 App 的歌曲缓存：音频文件占多数，也不是广告
+        if audioFiles > 0 && audioFiles >= max(1, images + videos) {
             return (0, [], true)
         }
 
@@ -497,11 +704,13 @@ struct AdCaptureView: View {
     @State private var loadError: String?
     @State private var showAppPicker = false
     @State private var selected: AdCaptureAppOption?
+    @State private var targets: [AdCaptureTarget] = []
 
     @State private var phase: Phase = .idle
     @State private var snapshot: AdCaptureSnapshot?
     @State private var hits: [AdCaptureHit] = []
     @State private var blindHits: [AdCaptureHit] = []
+    @State private var revisitHits: [AdCaptureHit] = []
     @State private var isScanning = false
     @State private var statusText = ""
     @State private var token: AdCaptureCancelToken?
@@ -537,6 +746,14 @@ struct AdCaptureView: View {
                 )
             }
 
+            if !revisitHits.isEmpty {
+                resultSection(
+                    title: Self.isEn ? "New after locking (recheck)" : "锁死后新出现的条目",
+                    symbol: "arrow.triangle.2.circlepath",
+                    items: revisitHits
+                )
+            }
+
             if hits.isEmpty && blindHits.isEmpty && phase == .done {
                 Section {
                     Text(Self.isEn
@@ -567,6 +784,9 @@ struct AdCaptureView: View {
             guard newPhase == .active else { return }
             autoCompareIfNeeded()
         }
+        .onChange(of: selected) { _, _ in
+            rebuildTargets()
+        }
     }
 
     // MARK: 分区
@@ -592,6 +812,13 @@ struct AdCaptureView: View {
                             Text(Self.isEn ? "Tap to pick the app you want to inspect" : "点一下选择要排查的 App")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                        }
+                        if selected != nil && !targets.isEmpty {
+                            Text(Self.isEn
+                                 ? "Will scan \(targets.count) container(s), AppGroups included"
+                                 : "将扫描 \(targets.count) 个容器（含关联共享组）")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
                         }
                     }
                     Spacer()
@@ -633,6 +860,17 @@ struct AdCaptureView: View {
                 } icon: {
                     Image(systemName: "exclamationmark.circle")
                         .foregroundStyle(.secondary)
+                }
+
+                Label {
+                    Text(Self.isEn
+                         ? "Entries with a document icon are config files (json / plist / xml) written during this launch. Locking one is usually better than locking a media folder: its path rarely changes, and the SDK just reads an empty config."
+                         : "带文档图标的条目是本次启动写入的配置文件（json / plist / xml）。优先锁它：路径通常不随日期变，SDK 读到空配置就当没广告。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "doc.text")
+                        .foregroundStyle(.orange)
                 }
             }
             .padding(.vertical, 2)
@@ -679,6 +917,13 @@ struct AdCaptureView: View {
                 Label(Self.isEn ? "Blind scan (size + content)" : "盲扫（按体积和内容）", systemImage: "magnifyingglass")
             }
             .disabled(selected == nil || isScanning)
+
+            Button {
+                runRevisit()
+            } label: {
+                Label(Self.isEn ? "Recheck locked folders" : "复查已锁目录（找新冒出的）", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(isScanning)
         } header: {
             HeaderLabel(Self.isEn ? "Actions" : "操作", symbol: "play.circle")
         } footer: {
@@ -704,11 +949,23 @@ struct AdCaptureView: View {
     private func hitRow(_ hit: AdCaptureHit) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
+                Image(systemName: hit.isFile ? "doc.text" : "folder")
+                    .font(.caption2)
+                    .foregroundStyle(hit.isFile ? .orange : .secondary)
                 Text(hit.relPath)
                     .font(.system(.footnote, design: .monospaced))
                     .lineLimit(2)
                     .truncationMode(.middle)
                 Spacer(minLength: 6)
+                if hit.isAppGroup {
+                    Text(Self.isEn ? "Group" : "共享组")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.teal.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.teal)
+                        .fixedSize()
+                }
                 Text("\(hit.score)")
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 6)
@@ -757,6 +1014,17 @@ struct AdCaptureView: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(isWatched(hit))
+
+                if canLockParent(hit) {
+                    Button {
+                        addParentToWatchList(hit)
+                    } label: {
+                        Label(Self.isEn ? "Lock parent" : "锁父目录", systemImage: "arrow.up.to.line")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.orange)
+                }
             }
             .padding(.top, 2)
         }
@@ -852,6 +1120,9 @@ struct AdCaptureView: View {
 
                 self.appOptions = options
                 self.isLoadingApps = false
+                if self.selected != nil {
+                    self.rebuildTargets()
+                }
                 if options.isEmpty {
                     self.loadError = LocalizationManager.isEnglish
                         ? "Scanned \(counts.0) app + \(counts.1) group containers, resolved \(counts.2) Bundle IDs, 0 entries. Check the App Group line in the home log."
@@ -861,30 +1132,74 @@ struct AdCaptureView: View {
         }
     }
 
+    /// 选中 App 后自动把它关联的 AppGroup 一并纳入扫描范围
+    private func rebuildTargets() {
+        guard let app = selected else {
+            targets = []
+            return
+        }
+        var list: [AdCaptureTarget] = [
+            AdCaptureTarget(containerPath: app.containerPath, bundleID: app.bundleID, isAppGroup: app.isAppGroup)
+        ]
+        if !app.isAppGroup {
+            let prefix = ("group." + app.bundleID).lowercased()
+            for option in appOptions where option.isAppGroup {
+                let gid = option.bundleID.lowercased()
+                if gid == prefix || gid.hasPrefix(prefix + ".") {
+                    list.append(
+                        AdCaptureTarget(
+                            containerPath: option.containerPath,
+                            bundleID: option.bundleID,
+                            isAppGroup: true
+                        )
+                    )
+                }
+            }
+            // 快照里记过、但当前列表没枚举到的关联容器也保留
+            if let snap = snapshot, snap.targets.first?.containerPath == app.containerPath {
+                for t in snap.targets where !list.contains(where: { $0.containerPath == t.containerPath }) {
+                    list.append(t)
+                }
+            }
+        }
+        targets = list
+    }
+
+    private func fallbackTargets() -> [AdCaptureTarget] {
+        guard let app = selected else { return [] }
+        return [AdCaptureTarget(containerPath: app.containerPath, bundleID: app.bundleID, isAppGroup: app.isAppGroup)]
+    }
+
     private func startSnapshot() {
-        guard let target = selected else { return }
+        let scanTargets = targets.isEmpty ? fallbackTargets() : targets
+        guard !scanTargets.isEmpty else { return }
+
         isScanning = true
         hits = []
         blindHits = []
-        statusText = Self.isEn ? "Scanning container…" : "正在扫描容器…"
+        statusText = Self.isEn
+            ? "Scanning \(scanTargets.count) container(s)…"
+            : "正在扫描 \(scanTargets.count) 个容器…"
 
         let newToken = AdCaptureCancelToken()
         token = newToken
 
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = wq.grantAccess(path: target.containerPath, requireWrite: false)
-            let files = AdCaptureEngine.walk(
-                containerURL: URL(fileURLWithPath: target.containerPath),
-                maxDepth: 4,
-                token: newToken
-            )
+            var filesByContainer: [String: [String: AdCaptureFileMeta]] = [:]
+            for t in scanTargets {
+                if newToken.isCancelled { break }
+                _ = wq.grantAccess(path: t.containerPath, requireWrite: false)
+                filesByContainer[t.containerPath] = AdCaptureEngine.walk(
+                    containerURL: URL(fileURLWithPath: t.containerPath),
+                    maxDepth: 4,
+                    token: newToken
+                )
+            }
 
             let snap = AdCaptureSnapshot(
-                containerPath: target.containerPath,
-                bundleID: target.bundleID,
-                displayTitle: target.displayTitle,
                 createdAt: Date(),
-                files: files
+                targets: scanTargets,
+                filesByContainer: filesByContainer
             )
 
             DispatchQueue.main.async {
@@ -912,17 +1227,29 @@ struct AdCaptureView: View {
         token = newToken
 
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = wq.grantAccess(path: snap.containerPath, requireWrite: false)
-            let files = AdCaptureEngine.walk(
-                containerURL: URL(fileURLWithPath: snap.containerPath),
-                maxDepth: 4,
-                token: newToken
-            )
-            let result = AdCaptureEngine.diff(
-                old: snap.files,
-                new: files,
-                containerPath: snap.containerPath
-            )
+            var result: [AdCaptureHit] = []
+            for t in snap.targets {
+                if newToken.isCancelled { break }
+                _ = wq.grantAccess(path: t.containerPath, requireWrite: false)
+                let files = AdCaptureEngine.walk(
+                    containerURL: URL(fileURLWithPath: t.containerPath),
+                    maxDepth: 4,
+                    token: newToken
+                )
+                let old = snap.filesByContainer[t.containerPath] ?? [:]
+                result.append(
+                    contentsOf: AdCaptureEngine.diff(
+                        old: old,
+                        new: files,
+                        containerPath: t.containerPath,
+                        isAppGroup: t.isAppGroup
+                    )
+                )
+            }
+            result.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.bytes > rhs.bytes
+            }
 
             DispatchQueue.main.async {
                 self.isScanning = false
@@ -942,7 +1269,9 @@ struct AdCaptureView: View {
     }
 
     private func startBlindScan() {
-        guard let target = selected else { return }
+        let scanTargets = targets.isEmpty ? fallbackTargets() : targets
+        guard !scanTargets.isEmpty else { return }
+
         isScanning = true
         hits = []
         blindHits = []
@@ -952,12 +1281,23 @@ struct AdCaptureView: View {
         token = newToken
 
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = wq.grantAccess(path: target.containerPath, requireWrite: false)
-            let result = AdCaptureEngine.blindScan(
-                containerURL: URL(fileURLWithPath: target.containerPath),
-                maxDepth: 4,
-                token: newToken
-            )
+            var result: [AdCaptureHit] = []
+            for t in scanTargets {
+                if newToken.isCancelled { break }
+                _ = wq.grantAccess(path: t.containerPath, requireWrite: false)
+                result.append(
+                    contentsOf: AdCaptureEngine.blindScan(
+                        containerURL: URL(fileURLWithPath: t.containerPath),
+                        maxDepth: 4,
+                        isAppGroup: t.isAppGroup,
+                        token: newToken
+                    )
+                )
+            }
+            result.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.bytes > rhs.bytes
+            }
 
             DispatchQueue.main.async {
                 self.isScanning = false
@@ -966,7 +1306,7 @@ struct AdCaptureView: View {
                     self.statusText = ""
                     return
                 }
-                self.blindHits = result
+                self.blindHits = Array(result.prefix(60))
                 self.phase = .done
                 self.statusText = ""
             }
@@ -974,8 +1314,32 @@ struct AdCaptureView: View {
     }
 
     private func addToWatchList(_ hit: AdCaptureHit) {
-        let url = URL(fileURLWithPath: hit.fullPath)
-        let owner = (try? fm.attributesOfItem(atPath: hit.fullPath)[.ownerAccountName] as? String) ?? ""
+        addPathToWatchList(hit.fullPath, note: hit.relPath)
+    }
+
+    private func canLockParent(_ hit: AdCaptureHit) -> Bool {
+        let parent = (hit.fullPath as NSString).deletingLastPathComponent
+        return parent != hit.containerPath && parent.hasPrefix(hit.containerPath + "/")
+    }
+
+    private func addParentToWatchList(_ hit: AdCaptureHit) {
+        guard canLockParent(hit) else {
+            Alertinator.shared.alert(
+                title: Self.isEn ? "Already at container root" : "已经是容器根目录",
+                body: Self.isEn
+                    ? "Locking the container root itself is blocked by the safety policy."
+                    : "容器根目录不允许锁死，这是原有的安全策略。"
+            )
+            return
+        }
+        let parent = (hit.fullPath as NSString).deletingLastPathComponent
+        let parentRel = (hit.relPath as NSString).deletingLastPathComponent
+        addPathToWatchList(parent, note: parentRel.isEmpty ? hit.relPath : parentRel)
+    }
+
+    private func addPathToWatchList(_ path: String, note: String) {
+        let url = URL(fileURLWithPath: path)
+        let owner = (try? fm.attributesOfItem(atPath: path)[.ownerAccountName] as? String) ?? ""
 
         guard AdCustomWatchStore.shared.canAddAsCustomTarget(url: url, owner: owner) else {
             Alertinator.shared.alert(
@@ -988,7 +1352,7 @@ struct AdCaptureView: View {
         }
 
         let canon = AdCustomWatchStore.canonicalVarPath(url.standardizedFileURL.path)
-        AdCustomWatchStore.shared.addValidatedRule(canonicalPath: canon, note: hit.relPath)
+        AdCustomWatchStore.shared.addValidatedRule(canonicalPath: canon, note: note)
         Haptic.shared.notify(.success)
 
         Alertinator.shared.alert(
@@ -999,6 +1363,102 @@ struct AdCaptureView: View {
         )
     }
 
+    /// 复查：把已锁路径的父目录重扫一遍，只报告加锁之后又冒出来的条目
+    private func runRevisit() {
+        let rules = AdCustomWatchStore.shared.rulesSnapshot()
+        guard !rules.isEmpty else {
+            Alertinator.shared.alert(
+                title: Self.isEn ? "Nothing locked yet" : "锁死列表还是空的",
+                body: Self.isEn
+                    ? "Add at least one candidate to the ad blocker list first."
+                    : "先把至少一个候选加入锁死列表，再回来复查。"
+            )
+            return
+        }
+
+        struct ParentInfo {
+            var since: Date
+            var container: String
+            var isGroup: Bool
+        }
+
+        var parents: [String: ParentInfo] = [:]
+        for rule in rules {
+            let canon = AdCustomWatchStore.canonicalVarPath(rule.fullPath)
+            guard let container = AdCustomWatchStore.containerRootPath(forCanonicalPath: canon) else { continue }
+            let parent = (canon as NSString).deletingLastPathComponent
+            guard parent != container else { continue }
+            if var info = parents[parent] {
+                if rule.addedAt < info.since { info.since = rule.addedAt }
+                parents[parent] = info
+            } else {
+                parents[parent] = ParentInfo(
+                    since: rule.addedAt,
+                    container: container,
+                    isGroup: container.contains("/Shared/AppGroup/")
+                )
+            }
+        }
+
+        guard !parents.isEmpty else {
+            Alertinator.shared.alert(
+                title: Self.isEn ? "Nothing to recheck" : "没有可复查的目录",
+                body: Self.isEn
+                    ? "All locked rules sit directly in a container root."
+                    : "已锁的规则都直接在容器根目录下，没有可复查的父目录。"
+            )
+            return
+        }
+
+        let known = Set(rules.map { AdCustomWatchStore.canonicalVarPath($0.fullPath) })
+        isScanning = true
+        statusText = Self.isEn ? "Rechecking locked folders…" : "正在复查已锁目录…"
+
+        let newToken = AdCaptureCancelToken()
+        token = newToken
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var result: [AdCaptureHit] = []
+            for (parent, info) in parents {
+                if newToken.isCancelled { break }
+                _ = wq.grantAccess(path: parent, requireWrite: false)
+                result.append(
+                    contentsOf: AdCaptureEngine.rescanSiblings(
+                        parentPath: parent,
+                        containerPath: info.container,
+                        knownPaths: known,
+                        since: info.since,
+                        isAppGroup: info.isGroup,
+                        token: newToken
+                    )
+                )
+            }
+            result.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.bytes > rhs.bytes
+            }
+
+            DispatchQueue.main.async {
+                self.isScanning = false
+                self.token = nil
+                if newToken.isCancelled {
+                    self.statusText = ""
+                    return
+                }
+                self.revisitHits = result
+                self.statusText = ""
+                if result.isEmpty {
+                    Alertinator.shared.alert(
+                        title: LocalizationManager.isEnglish ? "No new entries" : "没有新出现的条目",
+                        body: LocalizationManager.isEnglish
+                            ? "Nothing new appeared in the locked folders since you added them."
+                            : "自加锁以来，这些父目录下没有新冒出来的条目。"
+                    )
+                }
+            }
+        }
+    }
+
     private func isWatched(_ hit: AdCaptureHit) -> Bool {
         AdCustomWatchStore.shared.contains(url: URL(fileURLWithPath: hit.fullPath))
     }
@@ -1007,7 +1467,8 @@ struct AdCaptureView: View {
 
     private func saveSnapshot(_ snap: AdCaptureSnapshot) {
         // 文件过多时不再落盘，避免写一个几十 MB 的 JSON
-        guard snap.files.count <= 60_000 else { return }
+        let total = snap.filesByContainer.values.reduce(0) { $0 + $1.count }
+        guard total <= 60_000 else { return }
         let url = URL.documentsDirectory.appendingPathComponent(Self.snapshotFileName)
         guard let data = try? JSONEncoder().encode(snap) else { return }
         try? data.write(to: url, options: .atomic)
@@ -1027,15 +1488,18 @@ struct AdCaptureView: View {
         }
         snapshot = snap
         phase = .waiting
-        if let match = appOptions.first(where: { $0.containerPath == snap.containerPath }) {
-            selected = match
-        } else {
-            selected = AdCaptureAppOption(
-                containerPath: snap.containerPath,
-                bundleID: snap.bundleID,
-                displayTitle: snap.displayTitle,
-                isAppGroup: snap.containerPath.contains("/Shared/AppGroup/")
-            )
+        targets = snap.targets
+        if let first = snap.targets.first {
+            if let match = appOptions.first(where: { $0.containerPath == first.containerPath }) {
+                selected = match
+            } else {
+                selected = AdCaptureAppOption(
+                    containerPath: first.containerPath,
+                    bundleID: first.bundleID,
+                    displayTitle: first.bundleID,
+                    isAppGroup: first.isAppGroup
+                )
+            }
         }
     }
 
