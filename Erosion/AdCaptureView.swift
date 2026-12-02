@@ -91,6 +91,12 @@ nonisolated struct AdCaptureHit: Identifiable, Hashable, Sendable {
     var isFile: Bool = false
 }
 
+nonisolated struct AdCapturePreview: Identifiable {
+    let id = UUID()
+    let path: String
+    let text: String
+}
+
 // MARK: - 取消令牌
 
 nonisolated final class AdCaptureCancelToken: @unchecked Sendable {
@@ -476,6 +482,133 @@ nonisolated enum AdCaptureEngine {
         return Array(sorted.prefix(40))
     }
 
+    // MARK: 时间窗扫描
+
+    /// 不依赖快照：直接列出「最近 N 分钟内被动过」的目录，适合频次控制、不知何时弹广告的场景
+    static func recentScan(
+        containerURL: URL,
+        within seconds: TimeInterval,
+        maxDepth: Int = 4,
+        isAppGroup: Bool = false,
+        token: AdCaptureCancelToken? = nil
+    ) -> [AdCaptureHit] {
+        struct Stats {
+            var bytes: Int64 = 0
+            var files = 0
+            var images = 0
+            var videos = 0
+            var configs = 0
+            var logFiles = 0
+            var audioFiles = 0
+            var newest: Double = 0
+        }
+
+        let rootPath = containerURL.standardizedFileURL.path
+        let cutoff = Date().timeIntervalSince1970 - seconds
+        var stats: [String: Stats] = [:]
+
+        func relativePath(_ full: String, _ fallback: String) -> String {
+            full.count > rootPath.count + 1 ? String(full.dropFirst(rootPath.count + 1)) : fallback
+        }
+
+        func accumulate(path: String, depth: Int) {
+            if token?.isCancelled == true { return }
+            if depth > maxDepth { return }
+            guard let names = try? fm.contentsOfDirectory(atPath: path) else { return }
+
+            for name in names {
+                if name == "." || name == ".." { continue }
+                let full = (path as NSString).appendingPathComponent(name)
+
+                var st = stat()
+                guard lstat(full, &st) == 0 else { continue }
+                let fmt = st.st_mode & S_IFMT
+                if fmt == S_IFLNK { continue }
+
+                let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000
+
+                if fmt == S_IFDIR {
+                    accumulate(path: full, depth: depth + 1)
+                    // 目录自身在窗口内被改动也记一笔，新建的空目录不会漏
+                    if mtime >= cutoff {
+                        let rel = relativePath(full, name)
+                        var s = stats[rel] ?? Stats()
+                        s.newest = max(s.newest, mtime)
+                        stats[rel] = s
+                    }
+                    continue
+                }
+
+                guard mtime >= cutoff else { continue }
+
+                let rel = relativePath(full, name)
+                let parent = (rel as NSString).deletingLastPathComponent
+                guard !parent.isEmpty else { continue }
+
+                var s = stats[parent] ?? Stats()
+                s.files += 1
+                s.bytes += Int64(st.st_size)
+                s.newest = max(s.newest, mtime)
+
+                let ext = (rel as NSString).pathExtension.lowercased()
+                if imageExts.contains(ext) { s.images += 1 }
+                else if videoExts.contains(ext) { s.videos += 1 }
+                else if configExts.contains(ext) { s.configs += 1 }
+                else if logishExts.contains(ext) { s.logFiles += 1 }
+                else if audioExts.contains(ext) { s.audioFiles += 1 }
+
+                stats[parent] = s
+            }
+        }
+
+        for root in scanRoots {
+            if token?.isCancelled == true { break }
+            let start = (rootPath as NSString).appendingPathComponent(root)
+            var st = stat()
+            guard lstat(start, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+            accumulate(path: start, depth: 1)
+        }
+
+        var hits: [AdCaptureHit] = []
+        for (rel, s) in stats {
+            let name = (rel as NSString).lastPathComponent
+            let scored = score(
+                name: name,
+                bytes: s.bytes,
+                images: s.images,
+                videos: s.videos,
+                configs: s.configs,
+                logFiles: s.logFiles,
+                audioFiles: s.audioFiles,
+                isNewDir: false,
+                added: s.files
+            )
+            guard !scored.noisy, scored.score > 0 else { continue }
+            // 空目录只有名字命中广告特征时才保留
+            if s.files == 0 && !scored.reasons.contains(.keyword) { continue }
+
+            hits.append(
+                AdCaptureHit(
+                    relPath: rel,
+                    fullPath: (rootPath as NSString).appendingPathComponent(rel),
+                    containerPath: rootPath,
+                    isAppGroup: isAppGroup,
+                    score: scored.score,
+                    bytes: s.bytes,
+                    fileCount: s.files,
+                    newest: Date(timeIntervalSince1970: s.newest),
+                    reasons: scored.reasons,
+                    source: .blind
+                )
+            )
+        }
+
+        return hits.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.bytes > rhs.bytes
+        }
+    }
+
     // MARK: 锁后复查
 
     private struct DirSummary {
@@ -711,6 +844,9 @@ struct AdCaptureView: View {
     @State private var hits: [AdCaptureHit] = []
     @State private var blindHits: [AdCaptureHit] = []
     @State private var revisitHits: [AdCaptureHit] = []
+    @State private var recentHits: [AdCaptureHit] = []
+    @State private var recentLabel = 15
+    @State private var previewTarget: AdCapturePreview?
     @State private var isScanning = false
     @State private var statusText = ""
     @State private var token: AdCaptureCancelToken?
@@ -754,6 +890,14 @@ struct AdCaptureView: View {
                 )
             }
 
+            if !recentHits.isEmpty {
+                resultSection(
+                    title: Self.isEn ? "Written in last \(recentLabel) min" : "最近 \(recentLabel) 分钟内写过的目录",
+                    symbol: "clock.badge.checkmark",
+                    items: recentHits
+                )
+            }
+
             if hits.isEmpty && blindHits.isEmpty && phase == .done {
                 Section {
                     Text(Self.isEn
@@ -775,6 +919,9 @@ struct AdCaptureView: View {
                 onRetry: { loadAppOptionsIfNeeded(force: true) },
                 selection: $selected
             )
+        }
+        .sheet(item: $previewTarget) { target in
+            AdCapturePreviewSheet(preview: target)
         }
         .onAppear {
             restoreSnapshotIfNeeded()
@@ -924,6 +1071,17 @@ struct AdCaptureView: View {
                 Label(Self.isEn ? "Recheck locked folders" : "复查已锁目录（找新冒出的）", systemImage: "arrow.triangle.2.circlepath")
             }
             .disabled(isScanning)
+
+            Menu {
+                ForEach([5, 15, 60, 180], id: \.self) { minutes in
+                    Button(Self.isEn ? "Last \(minutes) min" : "最近 \(minutes) 分钟") {
+                        startRecentScan(minutes: minutes)
+                    }
+                }
+            } label: {
+                Label(Self.isEn ? "Time window scan" : "时间窗扫描（最近…）", systemImage: "clock.badge.checkmark")
+            }
+            .disabled(selected == nil || isScanning)
         } header: {
             HeaderLabel(Self.isEn ? "Actions" : "操作", symbol: "play.circle")
         } footer: {
@@ -1000,6 +1158,16 @@ struct AdCaptureView: View {
                         .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.borderless)
+
+                if canPreview(hit) {
+                    Button {
+                        openPreview(hit)
+                    } label: {
+                        Text(Self.isEn ? "Preview" : "预览")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
+                }
 
                 Button {
                     addToWatchList(hit)
@@ -1463,6 +1631,99 @@ struct AdCaptureView: View {
         AdCustomWatchStore.shared.contains(url: URL(fileURLWithPath: hit.fullPath))
     }
 
+    private func canPreview(_ hit: AdCaptureHit) -> Bool {
+        if hit.isFile { return true }
+        let ext = (hit.fullPath as NSString).pathExtension.lowercased()
+        return ["json", "plist", "xml", "txt", "yaml", "yml", "cfg", "conf", "log"].contains(ext)
+    }
+
+    private func openPreview(_ hit: AdCaptureHit) {
+        let path = hit.fullPath
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = wq.grantAccess(path: path, requireWrite: false)
+            var text = ""
+            var isBinary = false
+
+            if let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) {
+                if let data = try? handle.read(upToCount: 6000) {
+                    if let s = String(data: data, encoding: .utf8) {
+                        text = s
+                    } else {
+                        isBinary = true
+                    }
+                }
+                try? handle.close()
+            } else {
+                text = LocalizationManager.isEnglish
+                    ? "Cannot read this file (permission or missing)."
+                    : "读取失败（可能无权限或文件已不存在）。"
+            }
+
+            if isBinary {
+                text = LocalizationManager.isEnglish
+                    ? "<binary data, not previewable as text>"
+                    : "<二进制内容，无法以文本方式预览>"
+            }
+
+            let preview = AdCapturePreview(path: path, text: text)
+            DispatchQueue.main.async {
+                self.previewTarget = preview
+            }
+        }
+    }
+
+    private func startRecentScan(minutes: Int) {
+        let scanTargets = targets.isEmpty ? fallbackTargets() : targets
+        guard !scanTargets.isEmpty else { return }
+
+        isScanning = true
+        recentHits = []
+        statusText = Self.isEn
+            ? "Scanning last \(minutes) min…"
+            : "正在扫描最近 \(minutes) 分钟…"
+
+        let window = TimeInterval(minutes * 60)
+        let newToken = AdCaptureCancelToken()
+        token = newToken
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var result: [AdCaptureHit] = []
+            for t in scanTargets {
+                if newToken.isCancelled { break }
+                _ = wq.grantAccess(path: t.containerPath, requireWrite: false)
+                result.append(
+                    contentsOf: AdCaptureEngine.recentScan(
+                        containerURL: URL(fileURLWithPath: t.containerPath),
+                        within: window,
+                        maxDepth: 4,
+                        isAppGroup: t.isAppGroup,
+                        token: newToken
+                    )
+                )
+            }
+            result.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.bytes > rhs.bytes
+            }
+
+            DispatchQueue.main.async {
+                self.isScanning = false
+                self.token = nil
+                if newToken.isCancelled {
+                    self.statusText = ""
+                    return
+                }
+                self.recentHits = Array(result.prefix(60))
+                self.recentLabel = minutes
+                self.phase = .done
+                self.statusText = ""
+                if !result.isEmpty {
+                    Haptic.shared.notify(.success)
+                }
+            }
+        }
+    }
+
     // MARK: 快照持久化
 
     private func saveSnapshot(_ snap: AdCaptureSnapshot) {
@@ -1631,6 +1892,46 @@ private struct AdCaptureAppPickerSheet: View {
                         ToolbarLabel("关闭", symbol: "xmark")
                     }
                 }
+            }
+        }
+    }
+}
+
+// MARK: - 配置预览
+
+private struct AdCapturePreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let preview: AdCapturePreview
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(preview.text)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .navigationTitle((preview.path as NSString).lastPathComponent)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        ToolbarLabel("关闭", symbol: "xmark")
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Text(preview.path)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(.ultraThinMaterial)
             }
         }
     }
